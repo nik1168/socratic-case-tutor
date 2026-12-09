@@ -1,5 +1,6 @@
 import asyncio
 import os
+import tempfile
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -21,6 +22,7 @@ from src.database import (
     get_messages,
     get_quality_over_time,
     get_sessions,
+    file_exists,
     init_db,
     save_messages,
     upsert_session,
@@ -37,11 +39,8 @@ from src.models import (
     SessionItem,
     UploadResponse,
 )
-from src.rag_service import CHROMA_DIR, index_pdf
-
-DATA_DIR = Path(os.environ.get("DATA_DIR", Path(__file__).resolve().parent.parent))
-UPLOAD_DIR = DATA_DIR / "uploads"
-UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+from src.rag_service import index_pdf
+from src.storage import store_pdf
 
 
 @asynccontextmanager
@@ -75,21 +74,21 @@ async def upload(file: UploadFile = File(...), session_id: str = Form(...)):
     if base_type != "application/pdf":
         raise HTTPException(status_code=400, detail="Only PDF files are accepted")
     file_id = str(uuid.uuid4())
-    dest = UPLOAD_DIR / f"{file_id}.pdf"
     content = await file.read()
-    dest.write_bytes(content)
-    index_pdf(file_id, dest)
+    with tempfile.TemporaryDirectory() as tmp:
+        pdf_path = Path(tmp) / f"{file_id}.pdf"
+        pdf_path.write_bytes(content)
+        # Parsing + embedding is blocking and slow; keep it off the event loop
+        # so other requests on this worker are still served.
+        await asyncio.to_thread(index_pdf, file_id, pdf_path)
+        await asyncio.to_thread(store_pdf, file_id, pdf_path)
     await upsert_session(app.state.pool, session_id, file_id, file.filename or file_id)
     return UploadResponse(file_id=file_id)
 
 
 @app.post("/chat", response_model=ChatResponse)
 async def chat(request: ChatRequest):
-    pdf_path = UPLOAD_DIR / f"{request.file_id}.pdf"
-    if not pdf_path.exists():
-        raise HTTPException(status_code=404, detail="File not found. Please upload the PDF again.")
-    chroma_path = CHROMA_DIR / request.file_id
-    if not chroma_path.exists():
+    if not await file_exists(app.state.pool, request.file_id):
         raise HTTPException(status_code=404, detail="File not found. Please upload the PDF again.")
 
     stored = await get_messages(app.state.pool, request.session_id, request.file_id)

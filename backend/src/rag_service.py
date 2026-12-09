@@ -1,73 +1,69 @@
+"""Vector indexing and retrieval backed by PostgreSQL + pgvector.
+
+Each uploaded PDF gets its own pgvector *collection* (named after its ``file_id``)
+inside the shared ``langchain_pg_collection`` / ``langchain_pg_embedding`` tables.
+Keeping vectors in the same Postgres as sessions and messages means the API
+container holds no local state, so it can run as several instances or be
+replaced on every deploy without losing indexes.
+"""
+
 import os
+from functools import lru_cache
 from pathlib import Path
 
-from langchain_anthropic import ChatAnthropic
-from langchain_chroma import Chroma
-from langchain_classic.chains import create_history_aware_retriever, create_retrieval_chain
-from langchain_classic.chains.combine_documents import create_stuff_documents_chain
 from langchain_community.document_loaders import PyPDFLoader
-from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
-from langchain_core.runnables import Runnable
 from langchain_core.vectorstores import VectorStoreRetriever
 from langchain_openai import OpenAIEmbeddings
+from langchain_postgres import PGVector
 from langchain_text_splitters import RecursiveCharacterTextSplitter
+from sqlalchemy import Engine, create_engine
 
-DATA_DIR = Path(os.environ.get("DATA_DIR", Path(__file__).resolve().parent.parent))
-CHROMA_DIR = DATA_DIR / "chroma"
+EMBEDDING_MODEL = "text-embedding-3-small"
+CHUNK_SIZE = 1000
+CHUNK_OVERLAP = 200
+TOP_K = 4
 
-SYSTEM_PROMPT = """You are an AI tutor helping students analyze business case studies.
-Your role is to help students think critically about the cases they are reading.
-Guide students toward insights through thoughtful questions and observations.
-Be concise and focused."""
+
+def _sqlalchemy_url(database_url: str) -> str:
+    """Turn a plain ``postgresql://`` URL (as asyncpg uses) into a psycopg 3 URL."""
+    for prefix in ("postgresql://", "postgres://"):
+        if database_url.startswith(prefix):
+            return "postgresql+psycopg://" + database_url[len(prefix):]
+    return database_url
+
+
+@lru_cache(maxsize=1)
+def get_engine() -> Engine:
+    """One pooled engine per process, shared by every request."""
+    return create_engine(
+        _sqlalchemy_url(os.environ["DATABASE_URL"]),
+        pool_pre_ping=True,
+        pool_size=5,
+    )
+
+
+def _embeddings() -> OpenAIEmbeddings:
+    return OpenAIEmbeddings(model=EMBEDDING_MODEL)
+
+
+def _vectorstore(file_id: str) -> PGVector:
+    return PGVector(
+        embeddings=_embeddings(),
+        connection=get_engine(),
+        collection_name=file_id,
+        use_jsonb=True,
+    )
 
 
 def index_pdf(file_id: str, file_path: Path) -> None:
-    loader = PyPDFLoader(str(file_path))
-    docs = loader.load()
-    splitter = RecursiveCharacterTextSplitter(chunk_size=1000, chunk_overlap=200)
+    """Chunk, embed and store a PDF. Blocking: call it via ``asyncio.to_thread``."""
+    docs = PyPDFLoader(str(file_path)).load()
+    splitter = RecursiveCharacterTextSplitter(chunk_size=CHUNK_SIZE, chunk_overlap=CHUNK_OVERLAP)
     chunks = splitter.split_documents(docs)
-    embeddings = OpenAIEmbeddings(model="text-embedding-3-small")
-    Chroma.from_documents(
-        chunks,
-        embeddings,
-        persist_directory=str(CHROMA_DIR / file_id),
-    )
+    for chunk in chunks:
+        chunk.metadata["file_id"] = file_id
+    _vectorstore(file_id).add_documents(chunks)
 
 
 def get_retriever(file_id: str) -> VectorStoreRetriever:
-    chroma_path = CHROMA_DIR / file_id
-    if not chroma_path.exists():
-        raise ValueError(f"No index found for file_id: {file_id}")
-    embeddings = OpenAIEmbeddings(model="text-embedding-3-small")
-    vectorstore = Chroma(
-        persist_directory=str(chroma_path),
-        embedding_function=embeddings,
-    )
-    return vectorstore.as_retriever(search_kwargs={"k": 4})
-
-
-def get_rag_chain(file_id: str) -> Runnable:
-    retriever = get_retriever(file_id)
-    llm = ChatAnthropic(model="claude-sonnet-4-6", max_tokens=1024)
-
-    contextualize_prompt = ChatPromptTemplate.from_messages([
-        (
-            "system",
-            "Given the chat history and the latest user question, rewrite it as a "
-            "standalone question. Return it as-is if already standalone.",
-        ),
-        MessagesPlaceholder("chat_history"),
-        ("human", "{input}"),
-    ])
-    history_aware_retriever = create_history_aware_retriever(
-        llm, retriever, contextualize_prompt
-    )
-
-    qa_prompt = ChatPromptTemplate.from_messages([
-        ("system", SYSTEM_PROMPT + "\n\nRelevant context from the case:\n{context}"),
-        MessagesPlaceholder("chat_history"),
-        ("human", "{input}"),
-    ])
-    question_answer_chain = create_stuff_documents_chain(llm, qa_prompt)
-
-    return create_retrieval_chain(history_aware_retriever, question_answer_chain)
+    return _vectorstore(file_id).as_retriever(search_kwargs={"k": TOP_K})
