@@ -37,7 +37,9 @@ jobs:
 
   nextjs:
     name: Next.js unit + E2E tests
-    runs-on: ubuntu-latest
+    # Pinned: ubuntu-latest moved to 26.04, which the pinned Playwright
+    # version cannot install Chromium on.
+    runs-on: ubuntu-24.04
     defaults:
       run:
         working-directory: nextjs
