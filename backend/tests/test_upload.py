@@ -34,3 +34,15 @@ def test_upload_calls_index_pdf(client, mock_index_pdf, fake_pdf_bytes):
     file_id = response.json()["file_id"]
     called_file_id, _ = mock_index_pdf.call_args[0]
     assert called_file_id == file_id
+
+
+def test_upload_stores_pdf_after_indexing(client, mock_index_pdf, mock_store_pdf, fake_pdf_bytes):
+    response = client.post(
+        "/upload",
+        files={"file": ("case.pdf", io.BytesIO(fake_pdf_bytes), "application/pdf")},
+        data={"session_id": "test-session"},
+    )
+    assert response.status_code == 200
+    mock_store_pdf.assert_called_once()
+    stored_file_id, _ = mock_store_pdf.call_args[0]
+    assert stored_file_id == response.json()["file_id"]

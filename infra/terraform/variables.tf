@@ -42,3 +42,9 @@ variable "cors_allowed_origins" {
   description = "Comma-separated CORS origins for the backend. After first apply, add the Amplify URL here and re-apply."
   default     = "http://localhost:3000"
 }
+
+variable "use_nat_gateway" {
+  description = "true = managed NAT Gateway (~USD 33/month + data, highly available). false = a t4g.nano NAT instance (~USD 4/month), fine for a demo."
+  type        = bool
+  default     = false
+}

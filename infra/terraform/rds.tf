@@ -1,8 +1,10 @@
 resource "aws_db_subnet_group" "main" {
   name       = "${var.project}-db-subnet-group"
-  subnet_ids = aws_subnet.public[*].id
+  subnet_ids = aws_subnet.private[*].id
 }
 
+# pgvector ships with RDS for PostgreSQL 16: the API runs
+# CREATE EXTENSION IF NOT EXISTS vector on first use, no parameter group needed.
 resource "aws_db_instance" "main" {
   identifier              = "${var.project}-postgres"
   engine                  = "postgres"

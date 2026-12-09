@@ -194,21 +194,12 @@ def test_chat_returns_502_when_agent_returns_empty_answer(client, fake_pdf_bytes
     assert response.status_code == 502
 
 
-def test_chat_returns_404_when_chroma_index_missing(client, fake_pdf_bytes, tmp_path, monkeypatch):
-    import src.main as main_module
-
-    upload_response = client.post(
-        "/upload",
-        files={"file": ("case.pdf", io.BytesIO(fake_pdf_bytes), "application/pdf")},
-        data={"session_id": "test-session"},
-    )
-    file_id = upload_response.json()["file_id"]
-
-    monkeypatch.setattr(main_module, "CHROMA_DIR", tmp_path / "empty_chroma")
+def test_chat_returns_404_when_file_was_never_indexed(client, indexed_files):
+    indexed_files.clear()
 
     response = client.post(
         "/chat",
-        json={"file_id": file_id, "session_id": "test-session", "message": "hello"},
+        json={"file_id": "never-uploaded", "session_id": "test-session", "message": "hello"},
     )
 
     assert response.status_code == 404

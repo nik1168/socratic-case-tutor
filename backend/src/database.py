@@ -47,6 +47,13 @@ async def upsert_session(pool, session_id: str, file_id: str, file_name: str) ->
     )
 
 
+async def file_exists(pool, file_id: str) -> bool:
+    """A file is chat-ready once /upload has indexed it and registered its session."""
+    return await pool.fetchval(
+        "SELECT EXISTS (SELECT 1 FROM sessions WHERE file_id = $1)", file_id
+    )
+
+
 async def save_messages(pool, session_id: str, file_id: str, messages: list[dict]) -> None:
     await pool.executemany(
         """

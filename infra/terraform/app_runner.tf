@@ -41,14 +41,29 @@ resource "aws_iam_role_policy" "app_runner_secrets" {
       Resource = [
         aws_secretsmanager_secret.anthropic_api_key.arn,
         aws_secretsmanager_secret.openai_api_key.arn,
+        aws_secretsmanager_secret.database_url.arn,
       ]
+    }]
+  })
+}
+
+resource "aws_iam_role_policy" "app_runner_uploads" {
+  name = "${var.project}-app-runner-uploads"
+  role = aws_iam_role.app_runner_instance.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect   = "Allow"
+      Action   = ["s3:PutObject", "s3:GetObject"]
+      Resource = "${aws_s3_bucket.uploads.arn}/uploads/*"
     }]
   })
 }
 
 resource "aws_apprunner_vpc_connector" "main" {
   vpc_connector_name = "${var.project}-connector"
-  subnets            = aws_subnet.public[*].id
+  subnets            = aws_subnet.private[*].id
   security_groups    = [aws_security_group.app_runner.id]
 }
 
@@ -68,13 +83,14 @@ resource "aws_apprunner_service" "backend" {
         port = "8000"
 
         runtime_environment_variables = {
-          DATABASE_URL    = "postgresql://${var.db_username}:${var.db_password}@${aws_db_instance.main.address}:${aws_db_instance.main.port}/case_tutor"
           ALLOWED_ORIGINS = var.cors_allowed_origins
+          UPLOAD_BUCKET   = aws_s3_bucket.uploads.bucket
         }
 
         runtime_environment_secrets = {
           ANTHROPIC_API_KEY = aws_secretsmanager_secret_version.anthropic_api_key.arn
           OPENAI_API_KEY    = aws_secretsmanager_secret_version.openai_api_key.arn
+          DATABASE_URL      = aws_secretsmanager_secret_version.database_url.arn
         }
       }
     }

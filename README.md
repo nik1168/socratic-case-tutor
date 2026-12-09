@@ -12,7 +12,7 @@ sequenceDiagram
     participant FastAPI
     participant PostgreSQL
     participant LangGraph
-    participant ChromaDB
+    participant pgvector as pgvector (PostgreSQL)
     participant Evaluator as Evaluator (claude-haiku)
 
     Browser->>FastAPI: POST /chat {message, file_id, session_id}
@@ -21,8 +21,8 @@ sequenceDiagram
 
     par asyncio.gather
         FastAPI->>LangGraph: run_agent(file_id, message, history)
-        LangGraph->>ChromaDB: Retrieve relevant chunks
-        ChromaDB-->>LangGraph: docs[]
+        LangGraph->>pgvector: Retrieve relevant chunks
+        pgvector-->>LangGraph: docs[]
         LangGraph->>LangGraph: Assess ambiguity
         Note over LangGraph: routes to clarify or socratic_respond
         LangGraph-->>FastAPI: {answer, response_type}
@@ -54,7 +54,7 @@ flowchart TD
             LG["LangGraph Agent\nclaude-sonnet-4-6"]
             EV["Evaluator\nclaude-haiku-4-5"]
         end
-        CV["ChromaDB\nper-file vector collections"]
+        CV["pgvector\nper-file collections (same PostgreSQL)"]
         API --> parallel
         LG --> CV
     end
@@ -73,7 +73,7 @@ flowchart TD
 
 **Parallel evaluation.** The Socratic response and the thinking-quality evaluation run concurrently with `asyncio.gather(..., return_exceptions=True)`. Each is independent — the evaluator never sees the tutor's answer, only the student's message and history.
 
-**ChromaDB co-located with the API.** Each uploaded PDF gets its own ChromaDB collection keyed by `file_id`. Vectors are stored on the local filesystem alongside the API process, trading operational simplicity for the scale requirements of a single-tenant tool.
+**Vectors in PostgreSQL (pgvector).** Each uploaded PDF gets its own pgvector collection keyed by `file_id`, stored in the same PostgreSQL as sessions and messages. The API container holds no local state, so it can run as several instances and survive redeploys. Original PDFs go to S3 when `UPLOAD_BUCKET` is set, otherwise to local disk; retrieval never reads them back. Indexing runs in a worker thread (`asyncio.to_thread`) so a large upload does not block the event loop.
 
 **PostgreSQL for all persistent state.** Sessions and messages use two tables with a compound primary key `(session_id, file_id)`. Schema is auto-migrated at startup via `asyncpg` — no migration framework required at this scale.
 
@@ -106,8 +106,9 @@ The `assess` node calls Claude with the retrieved context and returns a single w
 | Agent framework | LangGraph | 1.1 |
 | LLM (tutor) | Claude Sonnet 4.6 | via Anthropic API |
 | LLM (evaluator) | Claude Haiku 4.5 | via Anthropic API |
-| LangChain integrations | langchain-anthropic, langchain-chroma | 0.3 |
-| Vector store | ChromaDB | local |
+| LangChain integrations | langchain-anthropic, langchain-postgres | 0.3 / 0.0.19 |
+| Vector store | pgvector (PostgreSQL extension) | — |
+| Embeddings | OpenAI text-embedding-3-small | — |
 | PDF parsing | pypdf | 6 |
 | Database driver | asyncpg | 0.31 |
 | Database | PostgreSQL | 16 |
@@ -146,7 +147,7 @@ ALLOWED_ORIGINS=http://localhost:5173
 docker compose up -d
 ```
 
-This starts PostgreSQL 16 on port **5433** (to avoid conflicts with any local Postgres instance). The database schema is created automatically on first API startup.
+This starts PostgreSQL 16 with the pgvector extension (`pgvector/pgvector:pg16`) on port **5433** (to avoid conflicts with any local Postgres instance). The database schema is created automatically on first API startup.
 
 ### 3. Start the backend
 
@@ -179,7 +180,9 @@ Open `http://localhost:5173`.
 | `DATABASE_URL` | ✅ | PostgreSQL connection string (`postgresql://user:pass@host:port/db`) |
 | `ANTHROPIC_API_KEY` | ✅ | Anthropic API key for Claude access |
 | `ALLOWED_ORIGINS` | optional | Comma-separated list of allowed CORS origins (default: `http://localhost:5173`) |
-| `DATA_DIR` | optional | Base directory for PDF uploads and ChromaDB collections (default: repo root) |
+| `OPENAI_API_KEY` | ✅ | OpenAI API key, used for embeddings |
+| `UPLOAD_BUCKET` | optional | S3 bucket for original PDFs. Unset = local disk |
+| `DATA_DIR` | optional | Base directory for local PDF uploads (default: repo root) |
 
 ### Frontend
 
@@ -199,7 +202,7 @@ The frontend talks to the backend via a relative `/api` proxy configured in `vit
 
 ### `/upload`
 
-Multipart form: `file` (PDF) + `session_id` (UUID string). Saves the file, indexes it into ChromaDB, and registers the session in PostgreSQL.
+Multipart form: `file` (PDF) + `session_id` (UUID string). Indexes the file into pgvector, stores the original PDF (S3 or local disk), and registers the session in PostgreSQL.
 
 ### `/chat`
 
@@ -305,6 +308,35 @@ Set `DATABASE_URL`, `ANTHROPIC_API_KEY`, and `ALLOWED_ORIGINS` (the Vercel front
 
 **Frontend**: Vercel auto-deploys from `main`. Set `VITE_API_URL` to the Railway backend URL in the Vercel project settings.
 
+Railway's PostgreSQL must have the pgvector extension available (use Railway's pgvector Postgres template if `CREATE EXTENSION vector` fails). Also set `OPENAI_API_KEY`.
+
+### AWS (Terraform)
+
+`infra/terraform/` provisions the full stack on AWS:
+
+| Piece | Service |
+|---|---|
+| API | App Runner (1 vCPU / 2 GB) pulling from ECR |
+| Database + vectors | RDS PostgreSQL 16 with pgvector, private subnets |
+| PDFs | S3 (private, encrypted), reached through a free VPC gateway endpoint |
+| Outbound to Anthropic / OpenAI | NAT instance (t4g.nano) by default, or NAT Gateway with `use_nat_gateway = true` |
+| Secrets | Secrets Manager: Anthropic key, OpenAI key, `DATABASE_URL` |
+| Frontend | Amplify (Next.js SSR) |
+| CI/CD | GitHub Actions assumes an IAM role via OIDC and pushes the image to ECR; App Runner auto-deploys |
+
+First deploy (App Runner fails to create if the image does not exist yet):
+
+```bash
+cd infra/terraform
+terraform init
+terraform apply -target=aws_ecr_repository.backend -target=aws_iam_role.github_actions
+# build and push backend/ to the ECR URL (or set the GitHub secrets and push to main)
+terraform apply
+# then set cors_allowed_origins to the amplify_app_url output and apply again
+```
+
+GitHub secrets for the deploy job: `AWS_ROLE_ARN` (output `github_actions_role_arn`) and `ECR_REGISTRY` (output `ecr_repository_url`).
+
 ---
 
 ## Project Structure
@@ -316,7 +348,8 @@ case-tutor/
 │   │   ├── main.py          # FastAPI app, lifespan, all endpoints
 │   │   ├── agent.py         # LangGraph 4-node Socratic agent
 │   │   ├── evaluator.py     # Parallel thinking-quality evaluator
-│   │   ├── rag_service.py   # ChromaDB indexing and retrieval
+│   │   ├── rag_service.py   # pgvector indexing and retrieval
+│   │   ├── storage.py       # PDF storage: S3 or local disk
 │   │   ├── database.py      # asyncpg pool, schema init, CRUD
 │   │   ├── pdf_service.py   # pypdf text extraction
 │   │   └── models.py        # Pydantic request/response models

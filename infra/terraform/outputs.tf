@@ -23,3 +23,8 @@ output "rds_endpoint" {
   description = "RDS endpoint (internal)"
   sensitive   = true
 }
+
+output "uploads_bucket" {
+  value       = aws_s3_bucket.uploads.bucket
+  description = "S3 bucket for original PDFs"
+}

@@ -5,13 +5,17 @@ from src.main import app
 
 
 @pytest.fixture
-def mock_index_pdf(tmp_path, monkeypatch):
-    import src.main as main_module
-    chroma_dir = tmp_path / "chroma"
-    monkeypatch.setattr(main_module, "CHROMA_DIR", chroma_dir)
+def indexed_files():
+    """file_ids the fake indexer has seen; stands in for pgvector collections."""
+    return set()
 
-    def _fake_index(file_id, dest):
-        (chroma_dir / file_id).mkdir(parents=True, exist_ok=True)
+
+@pytest.fixture
+def mock_index_pdf(monkeypatch, indexed_files):
+    import src.main as main_module
+
+    def _fake_index(file_id, path):
+        indexed_files.add(file_id)
 
     mock = MagicMock(side_effect=_fake_index)
     monkeypatch.setattr(main_module, "index_pdf", mock)
@@ -19,9 +23,21 @@ def mock_index_pdf(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def client(tmp_path, monkeypatch, mock_index_pdf):
+def mock_store_pdf(monkeypatch):
     import src.main as main_module
-    monkeypatch.setattr(main_module, "UPLOAD_DIR", tmp_path)
+    mock = MagicMock(side_effect=lambda file_id, path: f"/fake/uploads/{file_id}.pdf")
+    monkeypatch.setattr(main_module, "store_pdf", mock)
+    return mock
+
+
+@pytest.fixture
+def client(monkeypatch, mock_index_pdf, mock_store_pdf, indexed_files):
+    import src.main as main_module
+
+    async def _file_exists(pool, file_id):
+        return file_id in indexed_files
+
+    monkeypatch.setattr(main_module, "file_exists", _file_exists)
     # Mock all DB functions so unit tests don't need a real Postgres connection.
     # Tests that need to assert specific DB behavior can override with patch().
     monkeypatch.setattr(main_module, "upsert_session", AsyncMock(return_value=None))
